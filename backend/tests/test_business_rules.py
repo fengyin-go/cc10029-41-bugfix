@@ -28,24 +28,34 @@ class TestObservationBusinessRules:
 
     def setup_method(self):
         store.rows("observation").clear()
+        store.rows("class_schedule").clear()
         self.svc = ObservationService()
+        self.schedule_svc = ClassScheduleService()
+        # 先准备一场已确认且无冲突的排课，观摩正式登记需要登记资格
+        schedule, _ = self.schedule_svc.create_entry({
+            "课程名称": "数学分析",
+            "授课教师": "李老师",
+            "上课时间": "2025-09-10 第1节",
+            "上课地点": "教一101",
+        })
+        self.schedule_svc.run_action(schedule["id"], "确认排课")
 
     def test_archive_requires_submitted_status(self):
-        entry, _ = self.svc.create_entry({"教师姓名": "李老师", "课程名称": "数学分析", "授课日期": "2025-09-10"})
+        entry, _ = self.svc.create_entry({"教师姓名": "李老师", "课程名称": "数学分析", "授课日期": "2025-09-10 第1节"})
         # 草稿状态不能直接归档
         result, msg = self.svc.run_action(entry["id"], "归档记录")
         assert result is None, "草稿状态不能直接归档"
         assert "先提交再归档" in msg
 
     def test_submit_then_archive_works(self):
-        entry, _ = self.svc.create_entry({"教师姓名": "李老师", "课程名称": "数学分析", "授课日期": "2025-09-10"})
+        entry, _ = self.svc.create_entry({"教师姓名": "李老师", "课程名称": "数学分析", "授课日期": "2025-09-10 第1节"})
         result, _ = self.svc.run_action(entry["id"], "提交记录")
         assert result["status"] == "已提交"
         result2, _ = self.svc.run_action(entry["id"], "归档记录")
         assert result2["status"] == "已归档"
 
     def test_archived_cannot_return_to_draft(self):
-        entry, _ = self.svc.create_entry({"教师姓名": "李老师", "课程名称": "数学分析", "授课日期": "2025-09-10"})
+        entry, _ = self.svc.create_entry({"教师姓名": "李老师", "课程名称": "数学分析", "授课日期": "2025-09-10 第1节"})
         self.svc.run_action(entry["id"], "提交记录")
         self.svc.run_action(entry["id"], "归档记录")
         result, msg = self.svc.run_action(entry["id"], "退回修改")
@@ -216,19 +226,290 @@ class TestClassScheduleBusinessRules:
         store.rows("class_schedule").clear()
         self.svc = ClassScheduleService()
 
-    def test_teacher_conflict_detection(self):
-        self.svc.create_entry({
-            "课程名称": "高等数学",
-            "授课教师": "周老师",
-            "上课时间": "周一1-2节"
+    def _make(self, teacher, slot, room, course="课程", status="待确认"):
+        entry, _ = self.svc.create_entry({
+            "课程名称": course,
+            "授课教师": teacher,
+            "上课时间": slot,
+            "上课地点": room,
         })
+        if status != entry["status"]:
+            store.find("class_schedule", entry["id"])["status"] = status
+        return entry
+
+    def test_teacher_conflict_detection(self):
+        self._make("周老师", "周一1-2节", "教101")
         store.rows("class_schedule")[-1]["status"] = "已确认"
         with pytest.raises(ValueError, match="排课冲突"):
             self.svc.create_entry({
                 "课程名称": "线性代数",
                 "授课教师": "周老师",
-                "上课时间": "周一1-2节"
+                "上课时间": "周一1-2节",
+                "上课地点": "教202",
             })
+
+    def test_room_conflict_detection_at_registration(self):
+        self._make("周老师", "周一1-2节", "教101")
+        store.rows("class_schedule")[-1]["status"] = "已确认"
+        # 不同教师抢同一间已被占用的教室，登记时就要按教室冲突拦截
+        with pytest.raises(ValueError, match="教室冲突"):
+            self.svc.create_entry({
+                "课程名称": "线性代数",
+                "授课教师": "吴老师",
+                "上课时间": "周一1-2节",
+                "上课地点": "教101",
+            })
+
+    def test_two_pending_teacher_conflicts_cannot_both_confirm(self):
+        """郑思周二9点两份待确认：只能确认登记最早的一张，第二张被排课冲突拦截。"""
+        first = self._make("郑思", "周二9:00-9:45", "教A-201", "离散数学")
+        second = self._make("郑思", "周二9:00-9:45", "教A-305", "算法设计")
+
+        ok1, msg1 = self.svc.run_action(first["id"], "确认排课")
+        assert ok1 is not None and ok1["status"] == "已确认"
+
+        ok2, msg2 = self.svc.run_action(second["id"], "确认排课")
+        assert ok2 is None
+        assert "排课冲突" in msg2
+        assert "授课教师" in msg2
+        assert store.find("class_schedule", second["id"])["status"] == "待确认"
+        # 被拦截的单子异常标记置位，并留下确认回执
+        assert store.find("class_schedule", second["id"])["abnormal"] is True
+        assert store.find("class_schedule", second["id"])["确认回执"]["结果"] == "冲突拦截"
+
+    def test_two_teachers_same_room_cannot_both_confirm(self):
+        """两个不同老师抢同一间教室：第二张按教室冲突拦截，与教师冲突原因分清。"""
+        first = self._make("周敏", "周三10:00-10:45", "实验楼-402", "大学物理")
+        second = self._make("陈岩", "周三10:00-10:45", "实验楼-402", "电路分析")
+
+        ok1, _ = self.svc.run_action(first["id"], "确认排课")
+        assert ok1 is not None and ok1["status"] == "已确认"
+
+        ok2, msg2 = self.svc.run_action(second["id"], "确认排课")
+        assert ok2 is None
+        assert "教室冲突" in msg2
+        assert "上课地点" in msg2
+        assert "排课冲突" not in msg2
+
+    def test_pending_priority_blocks_later_order(self):
+        """待确认冲突按登记先后排队：后面的单子在优先单未协调前不能抢先确认。"""
+        first = self._make("郑思", "周二9:00-9:45", "教A-201")
+        second = self._make("郑思", "周二9:00-9:45", "教A-305")
+
+        ok2, msg2 = self.svc.run_action(second["id"], "确认排课")
+        assert ok2 is None
+        assert f"#{first['id']}" in msg2
+        assert "优先" in msg2
+        # 优先单确认后，后单仍因已确认占用被拦，原因转为排课冲突
+        self.svc.run_action(first["id"], "确认排课")
+        ok2b, msg2b = self.svc.run_action(second["id"], "确认排课")
+        assert ok2b is None
+        assert "排课冲突" in msg2b
+
+    def test_teacher_and_room_conflict_reasons_are_distinct(self):
+        """同教师又同教室时，两条占用原因都要能分清。"""
+        first = self._make("王老师", "周五3-4节", "教303")
+        second = self._make("王老师", "周五3-4节", "教303", "另一门课")
+        self.svc.run_action(first["id"], "确认排课")
+        ok, msg = self.svc.run_action(second["id"], "确认排课")
+        assert ok is None
+        assert "排课冲突" in msg and "教室冲突" in msg
+        assert "授课教师" in msg and "上课地点" in msg
+
+    def test_confirmation_is_idempotent_and_receipt_recoverable(self):
+        """重复确认幂等返回；确认回执可从原排课单取回，模拟断线重连。"""
+        entry = self._make("林岚", "周一8:00-8:45", "教B-108")
+        ok, _ = self.svc.run_action(entry["id"], "确认排课")
+        assert ok["status"] == "已确认"
+
+        again, msg = self.svc.run_action(entry["id"], "确认排课")
+        assert again is not None and again["status"] == "已确认"
+        assert "确认回执已取回" in msg
+
+        receipt = self.svc.get_confirmation_receipt(entry["id"])
+        assert receipt["排课单号"] == entry["id"]
+        assert receipt["状态"] == "已确认"
+        assert receipt["确认回执"]["结果"] == "已确认"
+
+    def test_blocked_receipt_persists_for_reconnect(self):
+        first = self._make("郑思", "周二9:00-9:45", "教A-201")
+        second = self._make("郑思", "周二9:00-9:45", "教A-305")
+        self.svc.run_action(first["id"], "确认排课")
+        self.svc.run_action(second["id"], "确认排课")
+
+        receipt = self.svc.get_confirmation_receipt(second["id"])
+        assert receipt["状态"] == "待确认"
+        assert receipt["确认回执"]["结果"] == "冲突拦截"
+        assert receipt["确认回执"]["冲突明细"]
+
+    def test_no_conflict_schedule_confirms_normally(self):
+        entry = self._make("孙老师", "周四5-6节", "教405")
+        ok, _ = self.svc.run_action(entry["id"], "确认排课")
+        assert ok is not None and ok["status"] == "已确认"
+        assert ok["abnormal"] is False
+
+
+class TestObservationEligibilityRules:
+    """课堂观摩依据场次确认回执判断登记资格"""
+
+    def setup_method(self):
+        store.rows("class_schedule").clear()
+        store.rows("observation").clear()
+        self.schedule_svc = ClassScheduleService()
+        self.svc = ObservationService()
+
+    def _schedule(self, teacher, slot, room, course="软件工程导论"):
+        entry, _ = self.schedule_svc.create_entry({
+            "课程名称": course, "授课教师": teacher,
+            "上课时间": slot, "上课地点": room,
+        })
+        return entry
+
+    def test_formal_registration_requires_confirmed_slot(self):
+        schedule = self._schedule("林岚", "周一8:00-8:45", "教B-108")
+        # 未确认前不能正式登记
+        with pytest.raises(ValueError, match="预约意向"):
+            self.svc.create_entry({
+                "教师姓名": "林岚", "课程名称": "软件工程导论",
+                "授课日期": "周一8:00-8:45",
+            })
+        # 待协调场次可以先记预约意向
+        intent, _ = self.svc.create_entry({
+            "教师姓名": "林岚", "课程名称": "软件工程导论",
+            "授课日期": "周一8:00-8:45", "登记类型": "预约意向",
+        })
+        assert intent["status"] == "预约意向" and intent["abnormal"] is True
+
+        # 场次确认无冲突后，新的申请可以正式登记
+        self.schedule_svc.run_action(schedule["id"], "确认排课")
+        formal, _ = self.svc.create_entry({
+            "教师姓名": "林岚", "课程名称": "软件工程导论",
+            "授课日期": "周一8:00-8:45",
+        })
+        assert formal["登记类型"] == "正式登记"
+        assert formal["关联排课单"] == schedule["id"]
+
+    def test_conflicting_slot_only_accepts_intent(self):
+        first = self._schedule("郑思", "周二9:00-9:45", "教A-201", "离散数学")
+        second = self._schedule("郑思", "周二9:00-9:45", "教A-305", "算法设计")
+
+        # 两张都待确认时，预约待办能读到场次优先次序（#1 优先）
+        eligibility_pending = self.svc.slot_eligibility({
+            "教师姓名": "郑思", "课程名称": "算法设计",
+            "授课日期": "周二9:00-9:45", "上课地点": "教A-305",
+        })
+        assert eligibility_pending["可正式登记"] is False
+        assert eligibility_pending["优先单号"] == first["id"]
+
+        self.schedule_svc.run_action(first["id"], "确认排课")
+        # 第二张确认被拦，对应场次仍是待确认，只能预约意向
+        blocked, _ = self.schedule_svc.run_action(second["id"], "确认排课")
+        assert blocked is None
+
+        eligibility = self.svc.slot_eligibility({
+            "教师姓名": "郑思", "课程名称": "算法设计",
+            "授课日期": "周二9:00-9:45", "上课地点": "教A-305",
+        })
+        assert eligibility["可正式登记"] is False
+        assert eligibility["可预约意向"] is True
+        assert any(item["冲突原因"] == "排课冲突" for item in eligibility["冲突明细"])
+
+        intent, _ = self.svc.create_entry({
+            "教师姓名": "郑思", "课程名称": "算法设计",
+            "授课日期": "周二9:00-9:45", "登记类型": "预约意向",
+        })
+        todos = self.svc.booking_todos()
+        todo = next(item for item in todos if item["观摩记录号"] == intent["id"])
+        assert todo["可转正式登记"] is False
+        assert "排课冲突" in todo["办理指引"]
+
+    def test_booking_todo_reflects_latest_confirmation(self):
+        """预约待办读实时确认结果：场次协调确认后可转正式登记。"""
+        schedule = self._schedule("林岚", "周一8:00-8:45", "教B-108")
+        intent, _ = self.svc.create_entry({
+            "教师姓名": "林岚", "课程名称": "软件工程导论",
+            "授课日期": "周一8:00-8:45", "登记类型": "预约意向",
+        })
+        todo_before = self.svc.booking_todos()[0]
+        assert todo_before["可转正式登记"] is False
+
+        self.schedule_svc.run_action(schedule["id"], "确认排课")
+        todo_after = self.svc.booking_todos()[0]
+        assert todo_after["可转正式登记"] is True
+        assert "正式观摩登记" in todo_after["办理指引"]
+
+        # 此时提交预约意向会自动转正式登记再流转
+        result, _ = self.svc.run_action(intent["id"], "提交记录")
+        assert result is not None and result["status"] == "已提交"
+        assert result["登记类型"] == "正式登记"
+
+    def test_intent_cannot_be_submitted_before_coordination(self):
+        self._schedule("郑思", "周二9:00-9:45", "教A-201")
+        intent, _ = self.svc.create_entry({
+            "教师姓名": "郑思", "课程名称": "离散数学",
+            "授课日期": "周二9:00-9:45", "登记类型": "预约意向",
+        })
+        result, msg = self.svc.run_action(intent["id"], "提交记录")
+        assert result is None
+        assert "预约意向" in msg and "协调" in msg
+
+    def test_eligibility_matches_schedule_slot_analysis(self):
+        """观摩端与排课端对可安排场次的判断一致。"""
+        schedule = self._schedule("林岚", "周一8:00-8:45", "教B-108")
+        self.schedule_svc.run_action(schedule["id"], "确认排课")
+        options = {item["排课单号"]: item for item in self.schedule_svc.schedule_options()}
+        eligibility = self.svc.slot_eligibility({
+            "教师姓名": "林岚", "课程名称": "软件工程导论",
+            "授课日期": "周一8:00-8:45",
+        })
+        assert options[schedule["id"]]["可观摩登记"] == eligibility["可正式登记"] is True
+
+    def test_room_conflict_visible_to_observation(self):
+        first = self._schedule("周敏", "周三10:00-10:45", "实验楼-402", "大学物理")
+        second = self._schedule("陈岩", "周三10:00-10:45", "实验楼-402", "电路分析")
+        self.schedule_svc.run_action(first["id"], "确认排课")
+        self.schedule_svc.run_action(second["id"], "确认排课")
+        eligibility = self.svc.slot_eligibility({
+            "教师姓名": "陈岩", "课程名称": "电路分析",
+            "授课日期": "周三10:00-10:45", "教室编号": "实验楼-402",
+        })
+        assert eligibility["可正式登记"] is False
+        assert any(item["冲突原因"] == "教室冲突" for item in eligibility["冲突明细"])
+
+
+class TestScheduleConcurrentConfirmation:
+    """两个窗口并发确认同一批冲突排课：加锁后只能有一张成功。"""
+
+    def setup_method(self):
+        store.rows("class_schedule").clear()
+        self.svc = ClassScheduleService()
+
+    def test_concurrent_teacher_conflict_only_one_confirmed(self):
+        import threading
+
+        entries = [
+            self.svc.create_entry({
+                "课程名称": f"课程{i}", "授课教师": "郑思",
+                "上课时间": "周二9:00-9:45", "上课地点": f"教A-{200 + i}",
+            })[0]
+            for i in range(2)
+        ]
+        outcomes: list[tuple[int, bool]] = []
+
+        def worker(entry):
+            result, _ = self.svc.run_action(entry["id"], "确认排课")
+            outcomes.append((entry["id"], result is not None))
+
+        threads = [threading.Thread(target=worker, args=(entry,)) for entry in entries]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        assert sum(1 for _, ok in outcomes if ok) == 1
+        confirmed = [row for row in store.rows("class_schedule") if row["status"] == "已确认"]
+        assert len(confirmed) == 1
+
 
 
 class TestResourceApplyBusinessRules:

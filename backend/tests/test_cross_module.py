@@ -14,12 +14,26 @@ from app.services.lesson_prep import LessonPrepService
 from app.services.exam_analysis import ExamAnalysisService
 from app.services.quality_report import QualityReportService
 from app.services.syllabus_rev import SyllabusRevService
+from app.services.class_schedule import ClassScheduleService
 
 
 def clear_all():
     """清理所有模块数据"""
     for name in store.module_names():
         store.rows(name).clear()
+
+
+def confirm_schedule(teacher: str, course: str, slot: str, room: str = "教一101"):
+    """登记并确认一场无冲突排课，供观摩正式登记取得资格。"""
+    schedule_svc = ClassScheduleService()
+    entry, _ = schedule_svc.create_entry({
+        "课程名称": course,
+        "授课教师": teacher,
+        "上课时间": slot,
+        "上课地点": room,
+    })
+    schedule_svc.run_action(entry["id"], "确认排课")
+    return entry
 
 
 class TestObservationToFeedbackChain:
@@ -32,11 +46,13 @@ class TestObservationToFeedbackChain:
         self.plan_svc = ImprovePlanService()
 
     def test_observation_archived_then_feedback_signed_then_plan_approved(self):
+        # Step 0: 先确认一场无冲突排课，取得观摩正式登记资格
+        confirm_schedule("陈老师", "数据结构", "2025-10-20 第1节")
         # Step 1: 创建并提交观摩记录
         obs, _ = self.obs_svc.create_entry({
             "教师姓名": "陈老师",
             "课程名称": "数据结构",
-            "授课日期": "2025-10-20"
+            "授课日期": "2025-10-20 第1节"
         })
         self.obs_svc.run_action(obs["id"], "提交记录")
         self.obs_svc.run_action(obs["id"], "归档记录")
@@ -320,11 +336,12 @@ class TestCrossModuleHelpers:
         task_svc = ImproveTaskService()
         progress_svc = ProgressLogService()
 
-        # 观摩
+        # 观摩（先确认对应场次，再做正式登记）
+        confirm_schedule("全链路测试老师", "操作系统", "2025-12-01 第2节")
         obs, _ = obs_svc.create_entry({
             "教师姓名": "全链路测试老师",
             "课程名称": "操作系统",
-            "授课日期": "2025-12-01"
+            "授课日期": "2025-12-01 第2节"
         })
         obs_svc.run_action(obs["id"], "提交记录")
         obs_svc.run_action(obs["id"], "归档记录")
